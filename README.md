@@ -46,6 +46,22 @@ packages automatically, before the runtime downloads its boot files. The initial
 - a successful response is returned untouched, so a healthy cached start is exactly as fast as before (tested: no extra requests);
 - if the retry fails too (the server really is down), its result is returned and the app fails exactly as it would have.
 
+### Without Blazor: plain `dotnet.js` (tested)
+
+Apps that boot `_framework/dotnet.js` directly, with no `blazor.webassembly.js` (SpawnDev.SpawnJS.RazorRenderer apps, any non-Blazor .NET
+WebAssembly app), have the same bug and get the same fix with no extra setup:
+
+- The SDK builds the boot config into `dotnet.js` and gives every fingerprinted asset `"cache": "force-cache"` there too.
+- The runtime's own download retry (`enableDownloadRetry`, on by default without Blazor) repeats the same request with the same cache mode,
+  so it gets the same stored error back and does not heal it.
+- The SDK lists the package's initializer in the boot config's `resources.modulesAfterConfigLoaded` as well. The plain loader imports those
+  modules before it resolves `afterConfigLoaded`, and asset downloads only start after that, so the fetch wrapper is installed before the first
+  boot download.
+
+Boot with the SDK-generated config (`dotnet.create()` / `dotnet.run()` from `./_framework/dotnet.js`, without replacing `config.resources`).
+The fault-server tests cover this loader (`dotnet.html` in the demo, the "plain dotnet.js" cases): the control publish stays broken after the
+host recovers, and the fix publish boots on the first reload and is a plain cache hit after that, for CoreLib and `dotnet.native.wasm`, 503 and 404.
+
 When a file is recovered, the console shows:
 
 ```

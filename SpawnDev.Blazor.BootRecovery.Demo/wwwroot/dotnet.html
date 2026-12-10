@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <title>SpawnDev.Blazor.BootRecovery.Demo - plain dotnet.js</title>
+    <base href="/" />
+</head>
+<body>
+    <!-- Boots WITHOUT blazor.webassembly.js, the way an app on SpawnDev.SpawnJS.RazorRenderer (or any non-Blazor .NET WebAssembly app) does:
+         ./_framework/dotnet.js directly. dotnet.create() downloads every boot resource with the SDK-generated config (its fingerprinted assets
+         carry "cache": "force-cache") and starts the runtime without running Main (this demo's Main is a Blazor host). The plain loader imports
+         the package's lib.module.js from resources.modulesAfterConfigLoaded before any download, so the fetch wrapper must be in place.
+         Success = #booted + #recovered, the same markers the Blazor page renders. -->
+    <script type="module">
+        import { dotnet } from './_framework/dotnet.js';
+        try {
+            await dotnet.create();
+            const state = globalThis[Symbol.for('SpawnDev.Blazor.BootRecovery')];
+            document.body.insertAdjacentHTML('beforeend',
+                `<div id="booted">booted with plain dotnet.js</div><div id="recovered">${state ? state.recovered.length : 'not installed'}</div>`);
+        } catch (e) {
+            console.error('[dotnet.html] boot failed: ' + e);
+        }
+    </script>
+</body>
+</html>

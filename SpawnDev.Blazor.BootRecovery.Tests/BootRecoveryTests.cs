@@ -27,8 +27,21 @@ public class BootRecoveryTests
     /// (OverrideHtmlAssetPlaceholders=false: plain blazor.webassembly.js / dotnet.js names, exactly how SpawnDev.GameUI.Demo and VoxelEngine
     /// publish), because the COI script injects the plain _framework/blazor.webassembly.js. The others use the template default (fingerprinted
     /// script + import map, like AssistZ and the ML demo). Boot assemblies are fingerprinted and fetched with force-cache in both.</summary>
-    static string Wwwroot(bool fix, bool serviceWorker) =>
-        Path.Combine(PublishRoot, (fix ? "fix" : "control") + (serviceWorker ? "-plain" : ""), "wwwroot");
+    static string Wwwroot(bool fix, Loader loader) =>
+        Path.Combine(PublishRoot, (fix ? "fix" : "control") + (loader == Loader.Blazor ? "" : "-plain"), "wwwroot");
+
+    /// <summary>How the page boots the runtime.</summary>
+    public enum Loader
+    {
+        /// <summary>index.html: blazor.webassembly.js (template default: fingerprinted script + import map).</summary>
+        Blazor,
+        /// <summary>coi.html: the COI service worker most SpawnDev demos use; every boot fetch goes through its fetch handler.</summary>
+        CoiServiceWorker,
+        /// <summary>dotnet.html: plain _framework/dotnet.js, NO blazor.webassembly.js (SpawnDev.SpawnJS.RazorRenderer apps, any non-Blazor
+        /// .NET WebAssembly app; Lore / Data 2026-12-10). The SDK-built boot config still gives the fingerprinted assets "cache": "force-cache",
+        /// the plain loader's own retry repeats the same request, and the package's initializer arrives via resources.modulesAfterConfigLoaded.</summary>
+        PlainDotnetJs,
+    }
 
     IPlaywright _playwright = null!;
     IBrowser _browser = null!;
@@ -45,15 +58,20 @@ public class BootRecoveryTests
         Publish(Path.Combine(PublishRoot, "control"), "-p:BootRecovery=false");
         Publish(Path.Combine(PublishRoot, "fix-plain"), fixArgs + " -p:OverrideHtmlAssetPlaceholders=false");
         Publish(Path.Combine(PublishRoot, "control-plain"), "-p:BootRecovery=false -p:OverrideHtmlAssetPlaceholders=false");
-        foreach (var sw in new[] { false, true })
+        foreach (var loader in new[] { Loader.Blazor, Loader.CoiServiceWorker })
         {
-            Assert.That(Directory.GetFiles(Wwwroot(true, sw), "SpawnDev.Blazor.BootRecovery*.lib.module.js", SearchOption.AllDirectories), Is.Not.Empty,
+            Assert.That(Directory.GetFiles(Wwwroot(true, loader), "SpawnDev.Blazor.BootRecovery*.lib.module.js", SearchOption.AllDirectories), Is.Not.Empty,
                 "a fix publish must contain the JS initializer");
-            Assert.That(Directory.GetFiles(Wwwroot(false, sw), "SpawnDev.Blazor.BootRecovery*.lib.module.js", SearchOption.AllDirectories), Is.Empty,
+            Assert.That(Directory.GetFiles(Wwwroot(false, loader), "SpawnDev.Blazor.BootRecovery*.lib.module.js", SearchOption.AllDirectories), Is.Empty,
                 "a control publish must NOT contain the JS initializer");
         }
-        Assert.That(File.Exists(Path.Combine(Wwwroot(true, true), "_framework", "blazor.webassembly.js")), Is.True,
+        Assert.That(File.Exists(Path.Combine(Wwwroot(true, Loader.CoiServiceWorker), "_framework", "blazor.webassembly.js")), Is.True,
             "the -plain publish must carry the plain blazor.webassembly.js the COI script injects");
+        // the plain-dotnet.js page imports _framework/dotnet.js by its plain name; the runtime's own loader must find the initializer in the boot config
+        var plainDotnet = Path.Combine(Wwwroot(true, Loader.PlainDotnetJs), "_framework", "dotnet.js");
+        Assert.That(File.Exists(plainDotnet), Is.True, "the -plain publish must carry the plain dotnet.js");
+        Assert.That(File.ReadAllText(plainDotnet), Does.Contain("\"modulesAfterConfigLoaded\"").And.Contain("SpawnDev.Blazor.BootRecovery"),
+            "the fix publish's boot config must list the initializer for the runtime's own loader (resources.modulesAfterConfigLoaded)");
         _playwright = await Playwright.CreateAsync();
         _browser = await _playwright.Chromium.LaunchAsync(new() { Headless = true });
     }
@@ -87,11 +105,11 @@ public class BootRecoveryTests
 
     /// <summary>"" = index.html (default loader, no service worker). "coi.html" = the same app booted behind the COI service worker
     /// most SpawnDev demos use (copied verbatim from SpawnDev.GameUI.Demo): every boot fetch then goes through its fetch handler.</summary>
-    static string PagePath(bool serviceWorker) => serviceWorker ? "coi.html" : "";
+    static string PagePath(Loader loader) => loader switch { Loader.CoiServiceWorker => "coi.html", Loader.PlainDotnetJs => "dotnet.html", _ => "" };
 
     /// <summary>A service-worker case that is not actually controlled would pass while testing nothing.</summary>
-    static void AssertController(LoadResult r, bool serviceWorker, string when) =>
-        Assert.That(r.ServiceWorkerControlled, Is.EqualTo(serviceWorker), $"{when}: service worker control must be {serviceWorker}\n{r.Console}");
+    static void AssertController(LoadResult r, Loader loader, string when) =>
+        Assert.That(r.ServiceWorkerControlled, Is.EqualTo(loader == Loader.CoiServiceWorker), $"{when}: service worker control must be {loader == Loader.CoiServiceWorker}\n{r.Console}");
 
     /// <summary>Navigate (or reload) and wait for the app to either render #booted or fail to start.</summary>
     static async Task<LoadResult> LoadAsync(IPage page, string url, bool reload)
@@ -140,24 +158,25 @@ public class BootRecoveryTests
         }
     }
 
-    [TestCase(false)]
-    [TestCase(true)]
-    public async Task HealthyStart_NoRecovery_NoExtraRequests(bool serviceWorker)
+    [TestCase(Loader.Blazor)]
+    [TestCase(Loader.CoiServiceWorker)]
+    [TestCase(Loader.PlainDotnetJs)]
+    public async Task HealthyStart_NoRecovery_NoExtraRequests(Loader loader)
     {
-        await using var server = await FaultServer.StartAsync(Wwwroot(fix: true, serviceWorker));
+        await using var server = await FaultServer.StartAsync(Wwwroot(fix: true, loader));
         await using var context = await _browser.NewContextAsync();
         var page = await context.NewPageAsync();
 
-        var first = await LoadAsync(page, server.BaseUrl + PagePath(serviceWorker), reload: false);
+        var first = await LoadAsync(page, server.BaseUrl + PagePath(loader), reload: false);
         Assert.That(first.Outcome, Is.EqualTo(Outcome.Booted), first.Console);
-        AssertController(first, serviceWorker, "first load");
+        AssertController(first, loader, "first load");
         Assert.That(first.Recovered, Is.EqualTo(0), first.Console);
         int coreLib = server.RequestsMatching("System.Private.CoreLib.");
         Assert.That(coreLib, Is.EqualTo(1), "a healthy start fetches each boot resource once");
 
         var second = await LoadAsync(page, server.BaseUrl, reload: true);
         Assert.That(second.Outcome, Is.EqualTo(Outcome.Booted), second.Console);
-        AssertController(second, serviceWorker, "reload");
+        AssertController(second, loader, "reload");
         Assert.That(second.Recovered, Is.EqualTo(0), second.Console);
         Assert.That(server.RequestsMatching("System.Private.CoreLib."), Is.EqualTo(coreLib),
             "a healthy reload is served from the HTTP cache (force-cache): the fix must not add requests");
@@ -165,30 +184,35 @@ public class BootRecoveryTests
 
     static IEnumerable<TestCaseData> Faults()
     {
-        foreach (var serviceWorker in new[] { false, true })
+        foreach (var loader in new[] { Loader.Blazor, Loader.CoiServiceWorker, Loader.PlainDotnetJs })
             foreach (var prefix in new[] { "System.Private.CoreLib.", "dotnet.native." })
                 foreach (var status in new[] { 503, 404 })
-                    yield return new TestCaseData(prefix, status, serviceWorker)
-                        .SetArgDisplayNames(prefix.TrimEnd('.'), status.ToString(), serviceWorker ? "COI service worker" : "no service worker");
+                    yield return new TestCaseData(prefix, status, loader)
+                        .SetArgDisplayNames(prefix.TrimEnd('.'), status.ToString(), loader switch
+                        {
+                            Loader.CoiServiceWorker => "COI service worker",
+                            Loader.PlainDotnetJs => "plain dotnet.js",
+                            _ => "no service worker",
+                        });
     }
 
     [TestCaseSource(nameof(Faults))]
-    public async Task Control_WithoutFix_StaysBrokenAfterHostRecovers(string prefix, int status, bool serviceWorker)
+    public async Task Control_WithoutFix_StaysBrokenAfterHostRecovers(string prefix, int status, Loader loader)
     {
-        await using var server = await FaultServer.StartAsync(Wwwroot(fix: false, serviceWorker));
+        await using var server = await FaultServer.StartAsync(Wwwroot(fix: false, loader));
         server.FaultFilePrefix = prefix; server.FaultStatus = status; server.Outage = true;
         await using var context = await _browser.NewContextAsync();
         var page = await context.NewPageAsync();
 
-        var during = await LoadAsync(page, server.BaseUrl + PagePath(serviceWorker), reload: false);
+        var during = await LoadAsync(page, server.BaseUrl + PagePath(loader), reload: false);
         Assert.That(during.Outcome, Is.EqualTo(Outcome.Failed), "during the outage the app cannot boot\n" + during.Console);
-        AssertController(during, serviceWorker, "outage load");
+        AssertController(during, loader, "outage load");
         Assert.That(server.RequestsMatching(prefix), Is.GreaterThanOrEqualTo(1), "the faulted resource was requested");
 
         server.Outage = false;
         int before = server.RequestsMatching(prefix);
         var after = await LoadAsync(page, server.BaseUrl, reload: true);
-        AssertController(after, serviceWorker, "reload after recovery");
+        AssertController(after, loader, "reload after recovery");
         Assert.That(after.Outcome, Is.EqualTo(Outcome.Failed),
             $"BUG NOT REPRODUCED: without the fix the app booted after the host recovered ({prefix} {status}). If Chromium stopped caching " +
             $"this error, the control proves nothing for this case.\n{after.Console}");
@@ -197,21 +221,21 @@ public class BootRecoveryTests
     }
 
     [TestCaseSource(nameof(Faults))]
-    public async Task Fix_RecoversOnFirstReloadAfterHostRecovers(string prefix, int status, bool serviceWorker)
+    public async Task Fix_RecoversOnFirstReloadAfterHostRecovers(string prefix, int status, Loader loader)
     {
-        await using var server = await FaultServer.StartAsync(Wwwroot(fix: true, serviceWorker));
+        await using var server = await FaultServer.StartAsync(Wwwroot(fix: true, loader));
         server.FaultFilePrefix = prefix; server.FaultStatus = status; server.Outage = true;
         await using var context = await _browser.NewContextAsync();
         var page = await context.NewPageAsync();
 
-        var during = await LoadAsync(page, server.BaseUrl + PagePath(serviceWorker), reload: false);
+        var during = await LoadAsync(page, server.BaseUrl + PagePath(loader), reload: false);
         Assert.That(during.Outcome, Is.EqualTo(Outcome.Failed), "during the outage the app cannot boot, fix or not\n" + during.Console);
-        AssertController(during, serviceWorker, "outage load");
+        AssertController(during, loader, "outage load");
 
         server.Outage = false;
         int before = server.RequestsMatching(prefix);
         var after = await LoadAsync(page, server.BaseUrl, reload: true);
-        AssertController(after, serviceWorker, "reload after recovery");
+        AssertController(after, loader, "reload after recovery");
         Assert.That(after.Outcome, Is.EqualTo(Outcome.Booted), $"the fix must boot once the host recovered ({prefix} {status})\n{after.Console}");
         Assert.That(after.Recovered, Is.EqualTo(1), "exactly the one faulted resource was re-fetched\n" + after.Console);
         Assert.That(server.RequestsMatching(prefix), Is.EqualTo(before + 1), "one network re-fetch of the faulted resource");
@@ -219,7 +243,7 @@ public class BootRecoveryTests
         int healed = server.RequestsMatching(prefix);
         var next = await LoadAsync(page, server.BaseUrl, reload: true);
         Assert.That(next.Outcome, Is.EqualTo(Outcome.Booted), next.Console);
-        AssertController(next, serviceWorker, "load after the heal");
+        AssertController(next, loader, "load after the heal");
         Assert.That(next.Recovered, Is.EqualTo(0), "the cache entry was replaced: nothing to recover any more\n" + next.Console);
         Assert.That(server.RequestsMatching(prefix), Is.EqualTo(healed), "the healed entry is a plain cache hit again");
     }
